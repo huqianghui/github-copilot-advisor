@@ -108,6 +108,10 @@ def test_report_keeps_turns_outcomes_and_errors_without_image_bytes(pytester):
     assert len(first["events"]) == len(second["events"]) == 1
     assert first["events"][0]["stage"] == "kb_hit"
     assert first["events"][0]["tool_latencies_ms"] == {"search_solutions": 12}
+    assert first["events"][0]["trace_id"] != second["events"][0]["trace_id"]
+    first_timings = first["events"][0]["timings"]
+    assert any(s["name"] == "agent.turn" for s in first_timings)
+    assert all(s["span_id"] and s["duration_ms"] >= 0 for s in first_timings)
     assert first["duration_seconds"] >= 0
     raw = path.read_text(encoding="utf-8")
     assert "\u4e2d\u6587" in raw
@@ -215,20 +219,20 @@ class EmptySearch:
 class WebProvider:
     name = "brave"
 
-    async def search(self, query, top):
+    async def search(self, query, top, *, client=None):
         return [SearchResult(title="found", content="answer",
-                             url="https://example.test/result",
+                             url="https://docs.github.com/en/copilot/help",
                              origin="web", score=1)]
 
 class FailingProvider:
     name = "tavily"
 
-    async def search(self, query, top):
+    async def search(self, query, top, *, client=None):
         raise httpx.ConnectTimeout("private-connection-detail")
 
 async def search_backend(self, user_text, history, images=None):
     await CombinedSearch(EmptySearch(), EmptySearch()).search_solutions(user_text)
-    await WebSearchChain([FailingProvider(), WebProvider()]).search(user_text)
+    await WebSearchChain([FailingProvider(), WebProvider()]).retrieve(user_text)
     current_run.get().stage = "web"
     return f"Reply: {user_text}"
 
@@ -240,7 +244,12 @@ Backend.run = search_backend
     first, second = report["cases"][0]["turns"]
     for turn in (first, second):
         attempts = turn["events"][0].get("search_attempts", [])
-        assert len(attempts) == 4
+        assert len(attempts) == 6
+        assert turn["events"][0]["error"] is None
+        web_attempts = [a for a in attempts if a["source"] == "web"]
+        assert {(a["scope"], a["provider"], a["status"]) for a in web_attempts} == {
+            ("trusted", "tavily", "timeout"), ("general", "tavily", "timeout"),
+            ("trusted", "brave", "success"), ("general", "brave", "success")}
         by_provider = {attempt["provider"]: attempt for attempt in attempts}
         assert by_provider["azure_ai_search"]["status"] == "empty"
         assert by_provider["azure_ai_search"]["result_count"] == 0

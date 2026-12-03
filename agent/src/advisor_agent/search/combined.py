@@ -2,56 +2,77 @@
 合并策略由代码保证,不交给模型决定。"""
 import asyncio
 import logging
+from collections.abc import Awaitable
 
 from advisor_agent.search.models import SearchResult
 from advisor_agent.search.telemetry import SearchTrace
+from advisor_agent.search.web import validate_seconds
+from advisor_shared.telemetry import step, timed
 
 logger = logging.getLogger(__name__)
 
-SEARCH_BUDGET_SECONDS = 8.0
+SEARCH_BUDGET_SECONDS = 12.0
+GITHUB_SEARCH_BUDGET_SECONDS = 4.0
+
+
+async def _search_with_budget(operation: Awaitable[list[SearchResult]],
+                              budget_seconds: float) -> list[SearchResult]:
+    # Convert deadline cancellation to TimeoutError before SearchTrace records it.
+    timer = asyncio.timeout(budget_seconds)
+    async with timer:
+        results = await operation
+    # A dependency may suppress cancellation; its late results still miss the deadline.
+    if timer.expired():
+        raise TimeoutError("search budget exhausted")
+    return results
 
 
 class CombinedSearch:
     def __init__(self, kb, live,
-                 budget_seconds: float = SEARCH_BUDGET_SECONDS):
+                 budget_seconds: float = SEARCH_BUDGET_SECONDS, *,
+                 live_budget_seconds: float = GITHUB_SEARCH_BUDGET_SECONDS):
         self.kb = kb
         self.live = live
-        self.budget = budget_seconds
+        self.budget = validate_seconds(budget_seconds, "budget_seconds")
+        self.live_budget = min(
+            self.budget, validate_seconds(live_budget_seconds, "live_budget_seconds"))
 
+    @timed("search.combined")
     async def search_solutions(self, query: str,
                                product_area: str | None = None) -> dict:
         kb_trace = SearchTrace("kb", "azure_ai_search", self.budget)
-        live_trace = SearchTrace("github-live", "github", self.budget)
+        live_trace = SearchTrace("github-live", "github", self.live_budget)
         kb_task = asyncio.create_task(kb_trace.run(
-            self.kb.search(query, product_area=product_area)))
-        live_task = asyncio.create_task(live_trace.run(self.live.search(query)))
-        traces = {kb_task: kb_trace, live_task: live_trace}
+            _search_with_budget(
+                self.kb.search(query, product_area=product_area), self.budget)))
+        live_task = asyncio.create_task(live_trace.run(
+            _search_with_budget(self.live.search(query), self.live_budget)))
+        tasks = (kb_task, live_task)
         try:
-            done, pending = await asyncio.wait(traces, timeout=self.budget)
+            await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            for task in traces:
+            for task in tasks:
                 if not task.done():
                     task.cancel()
             # Finish cancellation before emitting the event, including on interruption.
-            await asyncio.gather(*traces, return_exceptions=True)
-        for task in pending:
-            traces[task].mark_budget_timeout()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-        def collect(task) -> list[SearchResult]:
-            if task not in done:
-                return []
+        def collect(task: asyncio.Task[list[SearchResult]]) -> list[SearchResult]:
             try:
                 return task.result()
-            except Exception:
-                logger.warning("search side failed", exc_info=True)
+            except Exception as error:
+                logger.warning("search side failed error_type=%s", type(error).__name__)
                 return []
 
         kb_results = collect(kb_task)
         live_results = collect(live_task)
-        seen_urls = {r.url for r in kb_results}
-        merged = kb_results + [r for r in live_results
-                               if r.url not in seen_urls]
-        return {
-            "no_results": not merged,
-            "results": [r.model_dump() for r in merged],
-        }
+        with step("search.merge", kb_count=len(kb_results),
+                  live_count=len(live_results)) as timing:
+            seen_urls = {r.url for r in kb_results}
+            merged = kb_results + [r for r in live_results
+                                   if r.url not in seen_urls]
+            timing.attributes["result_count"] = len(merged)
+            return {
+                "no_results": not merged,
+                "results": [r.model_dump() for r in merged],
+            }
